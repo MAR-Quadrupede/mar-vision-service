@@ -1,65 +1,61 @@
-# Specifiche API & Streaming Endpoints — M.A.R.
+# API e endpoint HTTP — `mar-vision-service`
 
-Il server di streaming integrato espone i flussi video MJPEG e gli endpoint REST utilizzati da **`dashboard-mar-quadrupede`** (Next.js) e da qualsiasi client HTTP.
+Il server MJPEG (`server/mjpeg_server.py`) espone stream e status usati da `mar-dashboard`, `mar-mobile` e da qualsiasi client HTTP.
 
-Porta predefinita: **`8443`** (configurabile con `--port`).
-
----
-
-## Flussi Video MJPEG (`multipart/x-mixed-replace`)
-
-Tutti i flussi video sono conformi allo standard MJPEG e includono gli header `Cache-Control: no-cache` e `Access-Control-Allow-Origin: *`.
-
-| Endpoint | Descrizione | Utilizzo nella Dashboard |
-| :--- | :--- | :--- |
-| `GET /stream_left.mjpg` | Stream occhio sinistro con annotazioni YOLO, bounding box e zona di pericolo | `VideoGrid.tsx` (Camera Sinistra) |
-| `GET /stream_right.mjpg` | Stream occhio destro con annotazioni YOLO, bounding box e zona di pericolo | `VideoGrid.tsx` (Camera Destra) |
-| `GET /stream_raw_left.mjpg` | Stream occhio sinistro RAW ad alta velocità (senza bounding box o elaborazioni) | Diagnostica e bassa latenza |
-| `GET /stream_raw_right.mjpg` | Stream occhio destro RAW ad alta velocità (senza bounding box o elaborazioni) | Diagnostica e calibrazione |
-| `GET /stream_depth.mjpg` | Mappa di disparità a falsi colori (colormapped Turbo/Jet) generata da StereoSGBM | Visualizzazione tridimensionale |
+**Porta predefinita: `8443`** (`config.py`, override CLI `--port`).  
+In K8s: Service porta 8443, NodePort **30080**.
 
 ---
 
-## REST API di Telemetria
+## Stream MJPEG
 
-###`GET /api/status`
+| Path | Contenuto |
+| :--- | :--- |
+| `GET /stream` | Frame compositio (alias principale) |
+| `GET /stream_left.mjpg` | Occhio sinistro (spesso con overlay) |
+| `GET /stream_right.mjpg` | Occhio destro |
+| `GET /stream_raw_left.mjpg` | Raw sinistra |
+| `GET /stream_raw_right.mjpg` | Raw destra |
+| `GET /stream_depth.mjpg` | Depth / disparità a falsi colori |
+| `GET /stream_map.mjpg` | Mappa navigazione top-down |
 
-Restituisce un payload JSON contenente la telemetria in tempo reale del sottosistema visivo e dei sensori.
+Esempi:
 
-####Esempio di Risposta JSON:
-
-```json
-{
-  "status": "ONLINE",
-  "fps": 28.4,
-  "model": "YOLOV8N",
-  "detections_count": 2,
-  "active_command": "CMD:FORWARD,50",
-  "action_type": "FORWARD",
-  "ultrasonic_distance_cm": 118.5,
-  "risk_level": "SAFE"
-}
+```bash
+curl -N http://127.0.0.1:8443/stream_left.mjpg --output /tmp/left.mjpg
+open http://127.0.0.1:8443/
 ```
 
-####Campi del Payload:
+Via Tailscale/NodePort:
 
-- **`status`** (`string`): Stato del server (`ONLINE`, `DISCONNECTED`).
-- **`fps`** (`float`): Frame rate effettivo del ciclo di acquisizione ed inferenza.
-- **`model`** (`string`): Modello YOLO attualmente caricato in memoria (es. `YOLOV8N`, `YOLO11M`).
-- **`detections_count`** (`integer`): Numero totale di oggetti attualmente tracciati nei frame.
-- **`active_command`** (`string`): Ultimo comando cinematica inviato ad Arduino (es. `CMD:FORWARD,50`, `CMD:STOP`).
-- **`action_type`** (`string`): Categoria azione (`FORWARD`, `STOP`, `TURN_LEFT`, `TURN_RIGHT`, `SLOW`).
-- **`ultrasonic_distance_cm`** (`float`): Distanza rilevata dal sensore ultrasuoni HC-SR04 (-1 se non disponibile).
-- **`risk_level`** (`string`): Livello di allerta computato (`SAFE`, `CAUTION`, `WARNING`, `DANGER`, `EMERGENCY`).
+```text
+http://<rpi>:30080/stream_left.mjpg
+```
+
+La dashboard non punta di norma direttamente all’hostname vision in browser: usa il proxy autenticato `GET /api/video/{left|right}` che inoltra a `mar-vision-service:8443` o `:30080`.
 
 ---
 
-##️ Interfaccia Web di Monitoraggio
+## Status JSON
 
-###`GET /`
+`GET /api/status` (alias legacy `/stato`)
 
-Accedendo con qualsiasi browser a `http://localhost:8443/` viene servita una dashboard web nativa in HTML5 / CSS3 scuro, che mostra in una griglia responsive:
-- Il flusso live annotato sinistro e destro
-- I due flussi raw di supporto
-- La lista degli endpoint per facile copia/incolla
-- Stato del server e connettività
+Restituisce telemetria di runtime (FPS stream/depth/YOLO, modello, conteggi, flag abilitazione). Schema esatto: campi popolati in `main.py` via `stream_server.update_status(...)`.
+
+---
+
+## UI nativa
+
+`GET /` serve una pagina HTML di monitoraggio con i principali stream. Utile per debug senza dashboard.
+
+---
+
+## MQTT correlato
+
+Gli endpoint HTTP non sostituiscono i topic:
+
+- `mar/vision/detections`
+- `mar/vision/ground_hazard`
+- `mar/vision/status`
+
+Il bridge verso la UI live passa da `mar-gateway` (WebSocket), non da questi path HTTP.

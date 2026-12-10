@@ -1,108 +1,129 @@
 # Microservizio: `mar-vision-service`
 
-**3D Stereo Perception, Disparity Depth & Edge AI Inference**  
-*Parte dell'architettura a microservizi M.A.R. (Multi-legged Autonomous Robot)*
+**Stereo depth (SGBM)**, inferenza **YOLO** on-edge, hazard a terra e streaming **MJPEG**.
+
+Documentazione dettagliata in `docs/`. Specifica di sistema: [`../ARCHITECTURE.md`](../ARCHITECTURE.md) §5.4 §7 §8.
 
 ---
 
-## Ruolo nell'Architettura a Microservizi
+## Ruolo
 
-`mar-vision-service` è il microservizio a maggiore intensità computazionale del robot. Gira su Raspberry Pi 5 ed è responsabile della **comprensione visiva e spaziale 3D**:
-1. **Acquisizione Stereo Global Shutter Sincronizzata**:
-   - Acquisizione simultanea dei frame sinistro e destro via USB 3.0 / USB 2.0 (telecamera ELP).
-   - Nessuna distorsione rolling-shutter durante i movimenti rapidi o le andature a trotto.
-2. **Stima di Profondità 3D (Stereo Depth) & Calibrazione Hardware**:
-   - Calibrazione intrinseca ed estrinseca reale caricata dal file `parametri_calibrazione_stereo.npz`.
-   - Pre-elaborazione del contrasto con CLAHE per adattarsi a condizioni di luce dinamiche.
-   - Calcolo della mappa di disparità tramite algoritmo `StereoSGBM` ed edge-preserving smoothing con filtro WLS.
-3. **Mappatura Spaziale 3D a 9 Zone & Rilevamento Dislivelli**:
-   - Segmentazione metrica della scena in 9 zone (`Alto`, `Centro`, `Basso` x `SX`, `Centro`, `DX`) con filtraggio statistico dei percentili 15°-85°.
-   - Rilevamento di ostacoli bassi a terra, scalini o buche ($Z_{\text{basso}} < 40\text{ cm}$) invisibili al LiDAR 2D orizzontale.
-4. **Edge AI Object Detection (YOLO)**:
-   - Riconoscimento semantico in tempo reale di ostacoli (*persone, animali, scatole, ostacoli rigidi*).
-   - Supporto modelli `yolov8n`, `yolo11n` e formati ONNX/NCNN per massimizzare il throughput sui 4 core Cortex-A76 del Raspberry Pi 5.
-5. **Streaming Video Multi-feed**:
-   - Server HTTP MJPEG per fornire flussi video diretti alla `mar-dashboard` (`/stream/left`, `/stream/right`, `/stream/depth`).
-6. **Pubblicazione Rilevamenti 3D su MQTT**:
-   - Pubblica le classi riconosciute, le coordinate 3D metriche e la griglia spaziale sul topic `mar/vision/detections`.
-   - Notifiche immediate di pericolo a terra sul topic `mar/vision/ground_hazard`.
+1. Acquisizione sincronizzata stereocamera Global Shutter USB.
+2. Rettifica e mappa di disparità / profondità (SGBM).
+3. Detection YOLO in thread dedicato (`MAR_YOLO_ENABLE=0` per disattivare).
+4. Griglia spaziale 3×3 (`Alto|Centro|Basso` × `SX|Centro|DX`) e ground hazard.
+5. Pubblicazione detection/hazard/status su MQTT per il decision-engine.
+6. Server HTTP multi-stream per dashboard/mobile.
+
+Il servizio **non** comanda i motori: l’attuazione passa da decision-engine → serial-bridge → firmware.
 
 ---
 
-## Interfacce, Endpoint HTTP e Topic MQTT
+## Porta HTTP
 
-### Endpoint HTTP Streaming
-* `http://<IP_RPI>:8080/stream/left`: Stream occhio sinistro con bounding box
-* `http://<IP_RPI>:8080/stream/right`: Stream occhio destro annotato
-* `http://<IP_RPI>:8080/stream/depth`: Mappa di disparità a falsi colori con overlay griglia 3D
-* `http://<IP_RPI>:8080/api/status`: JSON con telemetria FPS, modello attivo, conteggio ostacoli
+| Sorgente | Porta |
+| :--- | ---: |
+| Default codice (`config.py`, Dockerfile, K8s container) | **8443** |
+| NodePort K8s | **30080** → 8443 |
+| Compose root attuale | mappa `8080:8080` (**incoerente** col listener 8443; usare `8080:8443` o `8443:8443`) |
 
-### Topic MQTT
-* **`mar/vision/detections`** (Pub):
-  ```json
-  {
-    "timestamp": 1728940000.12,
-    "count": 1,
-    "objects": [
-      {
-        "class": "person",
-        "confidence": 0.88,
-        "bbox": [120, 80, 240, 320],
-        "distance_cm": 115.4,
-        "sector": "CENTER"
-      }
-    ],
-    "spatial_grid_3d": {
-      "Centro_Centro": [0.0, 0.0, 115.4],
-      "Basso_Centro": [0.0, -15.2, 85.0]
-    },
-    "ground_hazard": false,
-    "z_basso_cm": 85.0,
-    "z_centro_cm": 115.4
-  }
-  ```
-* **`mar/vision/ground_hazard`** (Pub):
-  ```json
-  {
-    "timestamp": 1728940000.15,
-    "z_basso_cm": 35.0,
-    "hazard": "TERRAIN_OR_LOW_OBSTACLE"
-  }
-  ```
+Nota: `STREAM_PORT=8080` nel ConfigMap K8s **non** è letto da `main.py` (usa 8443).
 
 ---
 
-## Struttura del Repository
+## Endpoint HTTP
+
+| Path | Contenuto |
+| :--- | :--- |
+| `GET /stream` | Frame compositio |
+| `GET /stream_left.mjpg` | Sinistra (annotata) |
+| `GET /stream_right.mjpg` | Destra |
+| `GET /stream_raw_left.mjpg` / `stream_raw_right.mjpg` | Raw |
+| `GET /stream_depth.mjpg` | Depth / disparità |
+| `GET /stream_map.mjpg` | Mappa navigazione 2D |
+| `GET /snapshot_left.jpg` / `snapshot_right.jpg` | Snapshot JPEG |
+| `GET /api/status` | JSON FPS, modello, ostacoli |
+| `GET /` | Pagina di monitoraggio nativa |
+
+La dashboard usa tipicamente il proxy autenticato `/api/video/{left|right}`.
+
+Dettaglio: [`docs/API_AND_ENDPOINTS.md`](docs/API_AND_ENDPOINTS.md).
+
+---
+
+## Topic MQTT
+
+| Topic | Dir | Contenuto tipico |
+| :--- | :--- | :--- |
+| `mar/vision/detections` | pub | griglia 3D, objects YOLO, risk, z_*_cm, ground_hazard |
+| `mar/vision/command` | pub | command/reason/risk/safety flags (etichette vision) |
+| `mar/vision/motion` | pub | stima moto se disponibile |
+| `mar/vision/ground_hazard` | pub | quando `z_basso` critico |
+| `mar/vision/status` | pub | FPS camera/depth/stream/yolo |
+
+Safety bands allineate a decision-engine: **40 / 70 / 80 cm**. Ground hazard tipico: `z_basso < 40 cm`.
+
+Esempi JSON: [`../ARCHITECTURE.md` §7](../ARCHITECTURE.md).
+
+---
+
+## Env principali
+
+| Env | Tipico K8s / default |
+| :--- | :--- |
+| `MAR_YOLO_ENABLE` | 1 |
+| `MAR_YOLO_PERIOD_S` | 0.5 |
+| `MAR_YOLO_IMGSZ` | 256 |
+| `MAR_YOLO_MODEL` | yolov8n.pt |
+| `MAR_YOLO_OBJ_TTL_S` | 1.5 |
+| `MAR_SGBM_DIV` / `MAR_RECT_DIV` | 4 / 2 |
+| `MAR_STREAM_MAX_W` | 1280 |
+| `MAR_TARGET_STREAM_FPS` | 15 (K8s) / config può differire |
+| `MAR_RISK_*` / `MAR_FOV_*` | stabilizzatore / FOV frames |
+| `MQTT_BROKER` | mar-mosquitto |
+
+---
+
+## Struttura
 
 ```text
 mar-vision-service/
-├── README.md                          # Questo documento
-├── requirements.txt                   # Dipendenze Python generiche
-├── requirements-raspberrypi.txt       # Dipendenze ottimizzate per Raspberry Pi 5
-├── config.py                          # Configurazione CLI e parametri stereo/AI
-├── main.py                            # Demone del microservizio
-├── camera/                            # Driver acquisizione stereo, calibrazione npz e griglia 3D
-├── detector/                          # Wrapper ultralytics per inferenza YOLO
-├── models/                            # Pesi neurali (yolov8n.pt, yolo11n.pt, ecc.)
-├── server/                            # Server HTTP multi-stream MJPEG
-├── scripts/                           # Script di benchmark modelli e utility
-└── docs/                              # Documentazione calibrazione ed endpoint
+├── main.py
+├── config.py
+├── camera/
+├── detector/
+├── server/mjpeg_server.py
+├── models/yolov8n.pt
+├── safety_bands.py
+├── scripts/
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── API_AND_ENDPOINTS.md
+│   ├── CALIBRATION.md
+│   ├── TROUBLESHOOTING.md
+│   └── ARDUINO_SETUP.md      # punta a mar-firmware
+├── requirements.txt
+├── requirements-raspberrypi.txt
+├── Dockerfile
+└── README.md
 ```
 
 ---
 
-## Avvio del Microservizio
+## Avvio
 
-### 1. Installazione Dipendenze
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # su RPi: requirements-raspberrypi.txt
+python main.py --headless --depth
 ```
 
-### 2. Esecuzione
-```bash
-# Avvio standard con profondità e streaming abilitati
-python main.py --depth
+### Verifica
 
-# Modalità Headless su Raspberry Pi 5 (senza display grafico locale)
-python main.py --headless --depth --model models/yolov8n.pt
+```bash
+curl -s http://127.0.0.1:8443/api/status
+open http://127.0.0.1:8443/
+mosquitto_sub -t 'mar/vision/detections' -v
 ```
+
+Calibrazione: [`docs/CALIBRATION.md`](docs/CALIBRATION.md).  
+Troubleshooting: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).

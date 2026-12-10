@@ -1,92 +1,46 @@
-#️ Architettura del Sistema di Stereovisione 3D — M.A.R.
+# Architettura di `mar-vision-service`
 
-Il modulo `stereovisione` costituisce l'organo di **percezione visiva attiva e comprensione spaziale 3D** del robot quadrupede bio-ispirato **M.A.R. (Multi-legged Autonomous Robot)** su Raspberry Pi 5 / macOS.
+Modulo di **percezione visiva 3D** del rover M.A.R.: acquisizione stereo, profondità, YOLO, hazard a terra, streaming MJPEG e pubblicazione MQTT.
+
+La topologia di sistema è in [`../../ARCHITECTURE.md`](../../ARCHITECTURE.md).
 
 ---
 
-## Flusso Computazionale e Pipeline dei Dati
-
-La pipeline di elaborazione elabora flussi sincronizzati ad alta velocità combinando Computer Vision geometrica (disparità) e intelligenza artificiale semantica (YOLO):
+## Pipeline
 
 ```mermaid
-flowchart TD
-    subgraph "Hardware Capture"
-        CAM["Stereocamera 3D Global Shutter USB"] -->|2560x800 @ 30fps| DRV["StereoCameraDriver"]
-        MOCK["Simulatore Sintetico (Fallback)"] -.->|Se camera non presente| DRV
-    end
-
-    subgraph "Stereo Splitting & Pre-Processing"
-        DRV -->|Split Orizzontale| LEFT_RAW["Frame Occhio SX (1280x800)"]
-        DRV -->|Split Orizzontale| RIGHT_RAW["Frame Occhio DX (1280x800)"]
-    end
-
-    subgraph "Percezione Semantica e Spaziale"
-        LEFT_RAW --> YOLO["YOLODetector (Batch Inference)"]
-        RIGHT_RAW --> YOLO
-        LEFT_RAW --> SGBM["StereoDepthEstimator (StereoSGBM)"]
-        RIGHT_RAW --> SGBM
-        SGBM -->|Mappa di Disparità d| DEPTH_Z["Stima Metrica Z = (f * B) / d"]
-        YOLO -->|Bounding Box + Classi| FUSION["Fusione Spaziale & Rischio"]
-        DEPTH_Z -->|Distanza 3D| FUSION
-    end
-
-    subgraph "Sensori Ausiliari & Controllo"
-        ARDUINO["Arduino Serial Bridge"] -->|ULTRASONIC:XXcm| FUSION
-        FUSION --> NAV["ObstacleAvoidanceEngine (3 Settori)"]
-        NAV -->|CMD:FORWARD / CMD:TURN / CMD:STOP| ARDUINO
-    end
-
-    subgraph "Output & Streaming Web"
-        FUSION --> OVERLAY["Rendering HUD & Bounding Boxes"]
-        OVERLAY --> MJPEG["MultiStreamServer (Porta 8443)"]
-        LEFT_RAW --> MJPEG
-        RIGHT_RAW --> MJPEG
-        MJPEG -.-> DASHBOARD["Dashboard Web Next.js"]
-    end
+flowchart LR
+  CAM[Stereo USB] --> CAP[camera capture]
+  CAP --> RECT[Rettifica]
+  RECT --> SGBM[StereoSGBM / depth]
+  RECT --> YOLO[YOLO thread]
+  SGBM --> HAZ[Ground hazard / griglia]
+  YOLO --> DET[detections]
+  HAZ --> MQTT[(MQTT mar/vision/*)]
+  DET --> MQTT
+  RECT --> MJPEG[MultiStreamServer :8443]
+  SGBM --> MJPEG
+  YOLO --> MJPEG
 ```
+
+Componenti principali:
+
+| Path | Funzione |
+| :--- | :--- |
+| `main.py` | Orchestrazione loop, MQTT, avvio server |
+| `config.py` | Parametri camera, SGBM, YOLO, stream (porta default **8443**) |
+| `camera/` | Acquisizione e depth |
+| `detector/` | Wrapper YOLO |
+| `server/mjpeg_server.py` | HTTP MJPEG + pagina status + `/api/status` |
+
+YOLO gira in thread separato per non bloccare depth/stream. Disattivazione: `MAR_YOLO_ENABLE=0`.
 
 ---
 
-## Moduli Software
+## Contratto verso il resto del sistema
 
-###1. `camera/`
-- **`StereoCameraDriver`**:
-  - Auto-discovery su backend `AVFoundation` (macOS) e `V4L2` (Linux).
-  - Configurazione hardware nativa per Global Shutter: disattivazione di autofocus ed auto-esposizione per prevenire artefatti e scatti durante i movimenti cinematici del quadrupede.
-  - Generatore di streaming sintetico dinamico (`mock`) in caso di assenza dell'hardware fisico, consentendo lo sviluppo e i test continui dell'intera pipeline.
-- **`StereoDepthEstimator`**:
-  - Implementa l'algoritmo **StereoSGBM** (*Semi-Global Block Matching*) di OpenCV.
-  - Calcola la disparità pixel per pixel tra occhio sinistro e destro.
-  - Estrae la distanza reale in centimetri all'interno del ROI (Region of Interest) centrale dei bounding box rilevati.
+- **Decision engine** consuma `mar/vision/detections` e `mar/vision/ground_hazard` insieme a LiDAR/US/IMU.
+- **Dashboard / mobile** consumano gli stream HTTP (diretti o via proxy `/api/video/*`) e lo status.
+- **Soglie distanza** allineate a `mar-decision-engine/safety_bands.py` (40 / 70 / 120 cm).
 
-###2. `detector/`
-- **`YOLODetector`**:
-  - Gestione unificata di tutti i modelli YOLO supportati da Ultralytics (v5, v8, v9, v10, v11, v26+).
-  - Supporto per tutte le dimensioni (nano `n`, small `s`, medium `m`, large `l`, extra-large `x`).
-  - Ottimizzazione dell'inferenza tramite batch processing sincrono su coppia stereo `[frame_left, frame_right]`.
-  - Rendering annotazioni con codice colore proporzionale al livello di rischio collisione.
-
-###3. `navigation/`
-- **`ObstacleAvoidanceEngine`**:
-  - Suddivide la visuale in **3 zone spaziali**: *Settore Sinistro*, *Corridoio Centrale Critico (Danger Zone)* e *Settore Destro*.
-  - Ponderazione multi-fattore del rischio:
-    $$Rischio = w_{US} \cdot Rischio_{Distanza} + (1 - w_{US}) \cdot Rischio_{Visivo}$$
-  - Logica decisionale:
-    - **EMERGENCY_STOP**: Rischio $\ge 3.5$ o $Z < 15-30\text{ cm}$.
-    - **EVADE_LEFT / EVADE_RIGHT**: Rischio $\ge 2.5$; sterzata nel settore libero.
-    - **SLOW_FORWARD**: Rischio $\ge 1.5$; rallentamento con cautela.
-    - **FORWARD**: Corridoio libero a velocità nominale.
-
-###4. `server/`
-- **`MultiStreamServer`**:
-  - Server HTTP multi-thread ad altissime prestazioni scritto con `ThreadingHTTPServer` della libreria standard Python.
-  - Zero latenza aggiuntiva: codifica JPEG asincrona e lock thread-safe.
-  - Header **CORS** (`Access-Control-Allow-Origin: *`) per il rendering immediato nella web application Next.js.
-  - Endpoint REST `/api/status` per telemetria, FPS e stato macchina.
-
-###5. `comms/`
-- **`ArduinoSerialBridge`**:
-  - Thread separato in background per l'ascolto non-bloccante della seriale USB.
-  - Parsing automatico della telemetria (`ULTRASONIC:XXcm`, `TLM:...`, `ARDUINO_READY`).
-  - Invio simultaneo del protocollo M.A.R. (`CMD:FORWARD,50`) e del carattere legacy (`F`) per massima compatibilità hardware.
-  - **Fail-safe di chiusura**: all'arresto del processo Python invia tassativamente `CMD:STOP` / `S` per evitare movimenti incontrollati del quadrupede.
+Il servizio **non** comanda i motori: l’attuazione passa da decision-engine → serial-bridge → `mar-firmware`.

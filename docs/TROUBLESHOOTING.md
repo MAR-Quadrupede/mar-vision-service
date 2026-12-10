@@ -1,91 +1,51 @@
-#️ Risoluzione Problemi (Troubleshooting) — M.A.R.
-
-Guida alla risoluzione dei problemi più comuni relativi a fotocamere stereo, permessi hardware, modelli YOLO e prestazioni.
+# Troubleshooting — `mar-vision-service`
 
 ---
 
-## 1. Problemi con la Stereocamera
+## Nessuno stream / connessione rifiutata
 
-###Sintomo: La telecamera non viene rilevata o fallisce l'apertura
-
-####Su macOS:
-1. **Permessi di Sicurezza e Privacy**:
-   - Vai in *Impostazioni di Sistema* -> *Privacy e Sicurezza* -> *Fotocamera*.
-   - Verifica che l'applicazione Terminale (o l'IDE in uso) sia abilitata.
-2. **Conflitto di Connessione**:
-   - Assicurati che altre applicazioni (FaceTime, Zoom, OBS, browser) non stiano occupando il dispositivo video.
-3. **Verifica Riconoscimento USB**:
+1. Verificare che il processo sia in ascolto su **8443**:
    ```bash
-   system_profiler SPCameraDataType
+   curl -sI http://127.0.0.1:8443/api/status
    ```
-
-####Su Linux / Raspberry Pi:
-1. **Verifica Nodi Video**:
-   ```bash
-   ls -la /dev/video*
-   v4l2-ctl --list-devices
-   ```
-2. **Permessi Gruppo Video**:
-   ```bash
-   sudo usermod -a -G video $USER
-   ```
-3. **Riavvia demone udev**:
-   ```bash
-   sudo udevadm control --reload-rules && sudo udevadm trigger
-   ```
-
-> [!NOTE]
-> Se nessuna telecamera fisica è collegata, il driver attiva automaticamente la **modalità simulatore sintetico (mock)**: puoi così testare il server web, la grafica e le API anche senza hardware collegato!
+2. In Docker Compose, se hai mappato `8080:8080` ma il container espone 8443, la pubblicazione host è sbagliata. Usare `8080:8443` oppure `8443:8443`.
+3. In K8s usare NodePort **30080** (target 8443), non 8080/30843.
+4. Controllare privilegi `/dev` e che la stereocamera risulti in `lsusb` / `/dev/video*`.
 
 ---
 
-## 2. Problemi Seriale con Arduino
+## FPS bassi su Raspberry Pi 5
 
-###Sintomo: Errore "Permission denied" su `/dev/ttyACM0` o `/dev/ttyUSB0`
-
-Aggiungi il tuo utente al gruppo `dialout`:
-```bash
-sudo usermod -a -G dialout $USER
-```
-Effettua il log out e rientra nella sessione affinché i permessi diventino attivi.
-
-###Sintomo: Porta seriale non trovata automaticamente
-Specifica esplicitamente la porta con il flag `--serial-port`:
-```bash
-python3 main.py --serial-port /dev/cu.usbmodem14101
-```
-
-Oppure disabilita temporaneamente la seriale se esegui solo test visivi:
-```bash
-python3 main.py --no-arduino
-```
+- Ridurre carico: `MAR_YOLO_IMGSZ=256`, `MAR_YOLO_PERIOD_S=0.5`, `MAR_SGBM_DIV=4`, `MAR_RECT_DIV=2`, `MAR_STREAM_MAX_W=1280`, `MAR_TARGET_STREAM_FPS=15` (valori già tipici nei manifest K8s).
+- Disattivare YOLO per isolare: `MAR_YOLO_ENABLE=0`.
+- Evitare client MJPEG multipli contemporanei ad alta risoluzione.
 
 ---
 
-## 3. Ottimizzazione Prestazioni e Frame Rate (FPS)
+## Video assenti in `mar-dashboard`
 
-###Sintomo: FPS bassi su Raspberry Pi 5 o 4
-1. **Scelta del Modello YOLO**:
-   - Usa **`yolov8n.pt`** (Nano): è il modello raccomandato con l'ottimo compromesso velocità/accuratezza per dispositivi embedded ARM (~15-30 FPS).
-   - Evita modelli `x` (extra-large come `yolo26x.pt` o `yolov8x.pt`) in tempo reale su CPU, in quanto pensati per GPU workstation dedicate.
-2. **Riduci Risoluzione di Cattura**:
-   ```bash
-   python3 main.py --width 1280 --height 400
-   ```
-3. **Esegui in Modalità Headless**:
-   L'apertura di finestre grafiche X11/Wayland con `cv2.imshow` consuma cicli CPU. Sui robot in produzione avvia sempre in headless:
-   ```bash
-   python3 main.py --headless
-   ```
-   I flussi visivi rimarranno comunque visibili a pieno framerate via rete su `http://<IP_ROBOT>:8443/`.
+1. Aprire direttamente `http://<host>:8443/` (o `:30080`) e verificare gli stream.
+2. Controllare le settings dashboard (`leftStreamUrl` / `rightStreamUrl` o proxy `/api/video/...`).
+3. Se si passa da Authelia/Cloudflare, verificare che la sessione SSO sia valida e che Caddy instradi `mar-vision` verso `mar-vision-service:8443`.
 
 ---
 
-## 4. Connessione con la Dashboard Next.js
+## Detection assenti / MQTT vuoto
 
-###Sintomo: I video non compaiono in `dashboard-mar-quadrupede`
-1. Assicurati che lo script di stereovisione sia in esecuzione sulla porta `8443`.
-2. Apri `http://localhost:8443/` nel browser: dovresti vedere la griglia di monitoraggio con i 4 stream.
-3. Se accedi da un altro PC/tablet via rete locale o Tailscale:
-   - Apri `dashboard-mar-quadrupede/components/VideoGrid.tsx` o verifica che punti all'IP corretto del robot.
-   - Tutti gli endpoint includono `Access-Control-Allow-Origin: *` per evitare blocchi CORS.
+1. `MAR_YOLO_ENABLE` deve essere `1` e il peso `models/yolov8n.pt` presente.
+2. Verificare publish: sottoscriversi a `mar/vision/detections` su Mosquitto.
+3. Controllare log del container per errori Torch/NCNN/OpenCV.
+
+---
+
+## Depth instabile / hazard spurious
+
+1. Rieseguire calibrazione stereo ([`CALIBRATION.md`](CALIBRATION.md)).
+2. Controllare allineamento meccanico e sync USB 3.0 (cavo/porta).
+3. Verificare soglie condivise con decision-engine (`safety_bands` 40/70/120 cm) e env `MAR_RISK_*` / `MAR_FOV_*`.
+
+---
+
+## Conflitto porta con altri servizi
+
+8443 è la porta del **solo** vision-service. Il gateway usa 8765; la dashboard 3000. Non confondere con NodePort esterni (30080/30765/30000).
