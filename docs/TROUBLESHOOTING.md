@@ -26,7 +26,7 @@
 
 1. Aprire direttamente `http://<host>:8443/` (o `:30080`) e verificare gli stream.
 2. Controllare le settings dashboard (`leftStreamUrl` / `rightStreamUrl` o proxy `/api/video/...`).
-3. Se si passa da Authelia/Cloudflare, verificare che la sessione SSO sia valida e che Caddy instradi `mar-vision` verso `mar-vision-service:8443`.
+3. In modalità campo, controllare che il proxy della GS su `192.168.42.1:30080` raggiunga il servizio video del rover.
 
 ---
 
