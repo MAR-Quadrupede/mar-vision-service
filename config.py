@@ -51,7 +51,7 @@ class DepthConfig:
     block_size: int = 5           # Optimal window size for robot ELP stereo camera
     baseline_cm: float = 6.0      # Physical distance between left & right lenses
     focal_length_px: float = 1006.5 # Default focal length in pixels (from mtx_L)
-    calibration_file: Optional[str] = "parametri_calibrazione_stereo.npz"
+    calibration_file: Optional[str] = None  # Explicit override; otherwise prefer the bundled camera calibration
     use_wls_filter: bool = True
     enable_spatial_grid: bool = True
     ground_hazard_threshold_cm: float = 40.0 # Trigger STOP_TERRA when lower ground obstacle detected

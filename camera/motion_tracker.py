@@ -40,7 +40,7 @@ class ObjectMotionTracker:
 
     def update(
         self,
-        target_z_cm: float,
+        target_z_cm: Optional[float],
         target_x_cm: float = 0.0,
         target_y_cm: float = 0.0,
         spatial_grid: Optional[Dict[str, Tuple[float, float, float]]] = None,
@@ -59,6 +59,14 @@ class ObjectMotionTracker:
             self.vx_ema = 0.0
 
         self.last_update_ts = t
+        if target_z_cm is None:
+            self.history.clear()
+            self.vz_ema = self.vx_ema = 0.0
+            self.ttc_sec = 999.0
+            self.is_approaching = False
+            self.motion_state = "NON OSSERVATO"
+            return {"motion_state": self.motion_state, "target_z_cm": None,
+                    "ttc_sec": self.ttc_sec, "timestamp": t}
 
         # Aggiungi campione valido
         if 10.0 <= target_z_cm <= 450.0:

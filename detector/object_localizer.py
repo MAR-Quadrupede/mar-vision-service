@@ -101,7 +101,10 @@ def localize_object(
 def localize_objects(objects: List[Any], depth_res: Optional[Dict[str, Any]], frame_shape: Tuple[int, int]) -> List[Dict[str, Any]]:
     """Arricchisce una lista di DetectedObject con la geometria 3D. Ritorna la lista di dict pronta per MQTT."""
     frame_h, frame_w = int(frame_shape[0]), int(frame_shape[1])
-    pts = depth_res.get("points_robot_cm") if depth_res else None
+    usable = depth_res and depth_res.get("calibrated") is True and not (
+        depth_res.get("safety_alarm") or depth_res.get("fov_blocked")
+    )
+    pts = depth_res.get("points_robot_cm") if usable else None
     scale = float(depth_res.get("points_scale", 2.0)) if depth_res else 2.0
     focal = depth_res.get("focal_rect_px") if depth_res else None
     out: List[Dict[str, Any]] = []

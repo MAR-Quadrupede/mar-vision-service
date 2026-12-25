@@ -43,7 +43,7 @@ IS_ARM = any(tag in platform.machine().lower() for tag in ("arm", "aarch64"))
 FRAME_W_ATTESO, FRAME_H_ATTESO = 2560, 800
 SGBM_DIV = int(os.getenv("MAR_SGBM_DIV", "4" if IS_ARM else "2"))
 RECT_DIV = int(os.getenv("MAR_RECT_DIV", "2" if IS_ARM else "1"))
-NUM_DISPARITIES = int(os.getenv("MAR_NUM_DISPARITIES", "96" if SGBM_DIV >= 4 else "192"))
+NUM_DISPARITIES = int(os.getenv("MAR_NUM_DISPARITIES", "112" if SGBM_DIV >= 4 else "224"))
 SGBM_BLOCK = 5 if SGBM_DIV >= 4 else 7
 VS = 1.0 / RECT_DIV
 STEP_SUB = max(1, 4 // max(1, SGBM_DIV))
@@ -53,7 +53,7 @@ TEX_MIN = float(os.getenv("MAR_TEX_MIN", "1.5"))
 # Limiti corridoio rover (camera montata sottosopra)
 ALTEZZA_MIN_ROBOT = -25.0  # cm
 ALTEZZA_MAX_ROBOT = 25.0   # cm
-MAX_DIST_CM = 300.0        # cm
+MAX_DIST_CM = float(os.getenv("MAR_STEREO_RANGE_CM", "550"))  # experimental; validate with measured targets
 SOGLIA_DISTANZA_CM = 200.0 # 2.0m soglia auto-switch Modo 0 -> Modo 3
 ISTERESI_CM = 15.0
 DENSITA_MIN = 0.5
@@ -97,6 +97,15 @@ def isola_blob_compatto(mask: np.ndarray) -> Optional[np.ndarray]:
     if stats[kmax, cv2.CC_STAT_AREA] < MIN_AREA_BLOB:
         return None
     return lab == kmax
+
+
+def nearest_depth_blob(mask: np.ndarray, z: np.ndarray) -> Optional[np.ndarray]:
+    """Find the first coherent surface in overlapping near-to-far depth slices."""
+    for upper_cm in range(40, 240, 10):
+        blob = isola_blob_compatto(mask & (z > upper_cm - 20) & (z <= upper_cm))
+        if blob is not None:
+            return blob
+    return None
 
 
 def stima_dy_epipolare(grigio_L: np.ndarray, grigio_R: np.ndarray) -> Optional[float]:
@@ -149,8 +158,8 @@ class StereoDepthEstimator:
         self.map_R_2 = None
         self.Q = np.eye(4, dtype=np.float64)
         self.Q_veloce = np.eye(4, dtype=np.float64)
-        # Sfasamento verticale epipolare: default calibrato su rover -28.0px (coerente con calibrazione_offset.json)
-        self.dy_epi = float(os.getenv("MAR_EPI_DY", "-28.0"))
+        # Le nuove matrici rettificano già la coppia; non riusare il vecchio -28 px.
+        self.dy_epi = float(os.getenv("MAR_EPI_DY", "0"))
         self.M_epi = np.float32([[1, 0, 0], [0, 1, self.dy_epi / SGBM_DIV]])
         self._dy_samples: List[float] = []
         self._dy_calibrated: bool = False
@@ -268,12 +277,24 @@ class StereoDepthEstimator:
             return
 
         try:
-            d = np.load(str(calib_file))
-            mtx_L, dist_L = d["mtx_L"], d["dist_L"]
-            mtx_R, dist_R = d["mtx_R"], d["dist_R"]
-            R, T = d["R"], d["T"]
-
             img_size = (self.w_eye, self.h_eye)
+            with np.load(calib_file, allow_pickle=False) as d:
+                if "image_size" in d and not np.array_equal(d["image_size"], img_size):
+                    raise ValueError(f"risoluzione calibrazione incompatibile: {d['image_size']}")
+                mtx_L, dist_L, mtx_R, dist_R, R, T = (
+                    d[key] for key in ("mtx_L", "dist_L", "mtx_R", "dist_R", "R", "T")
+                )
+            if not all(np.isfinite(a).all() for a in (mtx_L, dist_L, mtx_R, dist_R, R, T)):
+                raise ValueError("matrici di calibrazione non finite")
+            baseline_mm = float(np.linalg.norm(T))
+            expected_mm = float(os.getenv("MAR_STEREO_BASELINE_MM", str(self.config.baseline_cm * 10)))
+            if not np.isfinite(baseline_mm) or baseline_mm <= 0 or not np.isfinite(expected_mm) or expected_mm < 0:
+                raise ValueError("baseline stereo non valida")
+            if expected_mm and abs(baseline_mm - expected_mm) > 0.1 * expected_mm:
+                raise ValueError(
+                    f"baseline incompatibile: file {baseline_mm:.1f} mm, camera {expected_mm:.1f} mm"
+                )
+
             R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(
                 mtx_L, dist_L, mtx_R, dist_R, img_size, R, T,
                 flags=cv2.CALIB_ZERO_DISPARITY, alpha=0
@@ -285,10 +306,11 @@ class StereoDepthEstimator:
             # Su ARM le mappe vengono sottocampionate (RECT_DIV) come nello script originale
             if RECT_DIV > 1:
                 dim = (img_size[0] // RECT_DIV, img_size[1] // RECT_DIV)
-                map_L_x = (cv2.resize(map_L_x, dim, interpolation=cv2.INTER_AREA) + 0.5) / RECT_DIV - 0.5
-                map_L_y = (cv2.resize(map_L_y, dim, interpolation=cv2.INTER_AREA) + 0.5) / RECT_DIV - 0.5
-                map_R_x = (cv2.resize(map_R_x, dim, interpolation=cv2.INTER_AREA) + 0.5) / RECT_DIV - 0.5
-                map_R_y = (cv2.resize(map_R_y, dim, interpolation=cv2.INTER_AREA) + 0.5) / RECT_DIV - 0.5
+                # Reduce the output grid, not the coordinates into the full-resolution input.
+                map_L_x = cv2.resize(map_L_x, dim, interpolation=cv2.INTER_AREA)
+                map_L_y = cv2.resize(map_L_y, dim, interpolation=cv2.INTER_AREA)
+                map_R_x = cv2.resize(map_R_x, dim, interpolation=cv2.INTER_AREA)
+                map_R_y = cv2.resize(map_R_y, dim, interpolation=cv2.INTER_AREA)
 
             self.map_L_1, self.map_L_2 = mappe_veloci(map_L_x, map_L_y)
             self.map_R_1, self.map_R_2 = mappe_veloci(map_R_x, map_R_y)
@@ -402,7 +424,7 @@ class StereoDepthEstimator:
             if v_est is not None:
                 self._dy_samples.append(float(v_est))
                 if len(self._dy_samples) >= 3 and (max(self._dy_samples) - min(self._dy_samples)) < 6.0:
-                    self.dy_epi = float(np.median(self._dy_samples))
+                    self.dy_epi = float(np.median(self._dy_samples)) * RECT_DIV
                     self.M_epi = np.float32([[1, 0, 0], [0, 1, self.dy_epi / SGBM_DIV]])
                     self._dy_calibrated = True
                     print(f"  ✓ [DEPTH] Sfasamento verticale stimato e sincronizzato: {self.dy_epi:+.1f}px")
@@ -469,13 +491,15 @@ class StereoDepthEstimator:
             self.motivo_allarme = ""
 
         # 4. Ripenetrazione spaziale 3D nel corridoio utile
-        # Disparità scalata in pixel pieni (allineata a Q_veloce / 4)
-        disparity_veloce = disp_small[::STEP_SUB, ::STEP_SUB].astype(np.float32) * float(SGBM_DIV)
-        Q_veloce = self.Q.copy()
-        Q_veloce[0, 3] /= 4.0
-        Q_veloce[1, 3] /= 4.0
-        punti_3d = cv2.reprojectImageTo3D(disparity_veloce, Q_veloce)
-        punti_3d_cm = punti_3d / 10.0
+        disparity_veloce = disp_small[::STEP_SUB, ::STEP_SUB] * float(SGBM_DIV)
+        # Map sampled pixel centers and full-resolution disparity into calibration space.
+        grid_to_full = np.eye(4)
+        grid_to_full[0, 0] = grid_to_full[1, 1] = SGBM_DIV * STEP_SUB
+        grid_to_full[0, 3] = grid_to_full[1, 3] = (SGBM_DIV - 1) / 2.0
+        punti_3d_cm = cv2.reprojectImageTo3D(disparity_veloce, self.Q @ grid_to_full) / 10.0
+        punti_3d_cm[disparity_veloce <= 0] = np.nan
+        if not self.has_calibration:
+            punti_3d_cm.fill(np.nan)
         H_vel, W_vel = disparity_veloce.shape[:2]
 
         # Griglia Spaziale 3D a 9 Zone (Alto, Centro, Basso x SX, Centro, DX)
@@ -497,7 +521,7 @@ class StereoDepthEstimator:
                 roi_X = punti_robot_cm[r * h_step:(r + 1) * h_step, c * w_step:(c + 1) * w_step, 0]
                 roi_Y = punti_robot_cm[r * h_step:(r + 1) * h_step, c * w_step:(c + 1) * w_step, 1]
 
-                valid_grid = (roi_Z > 20.0) & (roi_Z <= 450.0) & np.isfinite(roi_Z)
+                valid_grid = (roi_Z > 20.0) & (roi_Z < MAX_DIST_CM) & np.isfinite(roi_Z)
                 if np.count_nonzero(valid_grid) > 12:
                     z_vals = roi_Z[valid_grid]
                     q_l, q_h = np.percentile(z_vals, [15, 85])
@@ -528,8 +552,7 @@ class StereoDepthEstimator:
             (np.abs(roi_robot[:, :, 0]) < 35.0) &
             (roi_robot[:, :, 1] > ALTEZZA_MIN_ROBOT) &
             (roi_robot[:, :, 1] < ALTEZZA_MAX_ROBOT) &
-            np.isfinite(roi_robot[:, :, 2]) &
-            (disparity_veloce[r_utile_min:r_utile_max, :] > 0.5)
+            np.isfinite(roi_robot[:, :, 2])  # invalid disparity was masked before rotating the cloud
         )
         mask_corridoio = filtra_densita(mask_corridoio)
 
@@ -540,11 +563,7 @@ class StereoDepthEstimator:
         offset_target = float(self.offset_x)
 
         if np.sum(mask_corridoio) > 15:
-            z_ostacoli_corridoio = roi_robot[:, :, 2][mask_corridoio]
-            z_min_ostacolo = float(np.percentile(z_ostacoli_corridoio, 15))
-
-            mask_target = mask_corridoio & (roi_robot[:, :, 2] <= (z_min_ostacolo + 35.0))
-            blob = isola_blob_compatto(mask_target)
+            blob = nearest_depth_blob(mask_corridoio, roi_robot[:, :, 2])
             if blob is not None:
                 sub_rows, cols_obs = np.where(blob)
                 rows_obs = sub_rows + r_utile_min
@@ -552,7 +571,8 @@ class StereoDepthEstimator:
                 if len(rows_obs) >= 12:
                     ostacolo_trovato = True
                     dist_ostacolo_cm = float(np.median(roi_robot[:, :, 2][blob]))
-                    disp_mediana_obs = float(np.median(disparity_veloce[r_utile_min:r_utile_max, :][blob]))
+                    robot_disp = disparity_veloce[::-1, ::-1]
+                    disp_mediana_obs = float(np.median(robot_disp[r_utile_min:r_utile_max, :][blob]))
 
                     # BBox nel frame eye (robot upright = già flip camera): scala griglia → eye
                     scale_px = float(SGBM_DIV) * float(max(1, STEP_SUB))
@@ -593,9 +613,16 @@ class StereoDepthEstimator:
 
         # FOV ostruito vero (foglio / mano / ostacolo a contatto ravvicinato <25cm):
         # A distanza < 25cm SGBM non ha parallasse sufficiente e produce invalid_ratio elevato.
-        has_trustworthy_z = bool(
-            ostacolo_trovato and 25.0 < float(dist_ostacolo_cm) < 220.0
-        ) or bool(28.0 < float(distanza_fronte_cm) < 220.0 and len(valide_centrale) > 18)
+        # A compact near obstacle can be valid in a sparse frame, but a handful of
+        # background matches must not clear an apparent occlusion in the corridor.
+        near_blob = ostacolo_trovato and 25.0 < dist_ostacolo_cm <= DIST_HIGH_CM
+        front_supported = (not fov_blocked and invalid_ratio <= 0.80
+                           and len(valide_centrale) > 18 and 30.0 < distanza_fronte_cm < MAX_DIST_CM)
+        has_trustworthy_z = (
+            self.has_calibration and not motivo_sic and not self.allarme_sic
+            and (near_blob or front_supported)
+        )
+        measured_front_cm = float(distanza_fronte_cm) if has_trustworthy_z else None
 
         fov_for_decision = bool(fov_blocked) and not has_trustworthy_z
         if fov_for_decision:
@@ -625,7 +652,7 @@ class StereoDepthEstimator:
         distanza_per_switch = float(distanza_raw)
 
         # Tracciamento dinamica 3D (avvicinamento, allontanamento, movimento, TTC, visione d'insieme)
-        target_z_calc = float(20.0 if fov_for_decision else (dist_ostacolo_cm if ostacolo_trovato else distanza_fronte_cm))
+        target_z_calc = measured_front_cm
         blob_cx = float(np.mean(roi_robot[:, :, 0][blob])) if (ostacolo_trovato and blob is not None and np.any(blob)) else 0.0
         blob_cy = float(np.mean(roi_robot[:, :, 1][blob])) if (ostacolo_trovato and blob is not None and np.any(blob)) else 0.0
         motion_telemetry = self.motion_tracker.update(
@@ -693,8 +720,9 @@ class StereoDepthEstimator:
         comando, motivo_cmd, risk_level, dist_decision = self.risk_stabilizer.update(
             float(distanza_raw),
             fov_blocked=bool(fov_for_decision),
-            safety_alarm=bool(self.allarme_sic),
-            safety_reason=self.motivo_allarme or "",
+            safety_alarm=bool(self.allarme_sic or measured_front_cm is None),
+            safety_reason=("calibrazione stereo assente o incompatibile" if not self.has_calibration
+                           else self.motivo_allarme or "profondità non misurata"),
         )
         # Distanza pubblicata = EMA stabile (non il grezzo che oscilla)
         distanza_per_switch = float(dist_decision)
@@ -707,6 +735,8 @@ class StereoDepthEstimator:
             "full_std": round(full_std, 2),
             "dist_raw_cm": round(float(distanza_raw), 1),
             "has_trustworthy_z": bool(has_trustworthy_z),
+            "measurement_source": ("near_blob" if near_blob else "front_surface") if has_trustworthy_z else None,
+            "measured_front_cm": round(measured_front_cm, 1) if measured_front_cm is not None else None,
         }
 
         # 7. Rendering delle modalità video (raddrizzate 180° per correggere il montaggio)
@@ -825,7 +855,8 @@ class StereoDepthEstimator:
             # Nuvola 3D (X,Y,Z in cm, frame robot, stessa orientazione di rect_left ma a
             # risoluzione ridotta SGBM_DIV/RECT_DIV) → usata per localizzare gli oggetti YOLO
             "points_robot_cm": punti_robot_cm,
-            "points_scale": float(SGBM_DIV) / float(RECT_DIV),  # rect_left px / points px
+            "calibrated": self.has_calibration,
+            "points_scale": float(SGBM_DIV * STEP_SUB) / float(RECT_DIV),  # rect_left px / points px
             "focal_rect_px": float(abs(self.Q[2, 3])) / float(RECT_DIV) if self.has_calibration else None,
             "composite": composite_view,
             "map_2d": mappa_navigazione,

@@ -41,7 +41,7 @@ STREAM_MAX_W = int(os.getenv("MAR_STREAM_MAX_W", "1280"))
 # YOLO ON di default (thread separato, non blocca depth/stream). MAR_YOLO_ENABLE=0 per disattivarlo.
 YOLO_ENABLE = os.getenv("MAR_YOLO_ENABLE", "1").strip().lower() in ("1", "true", "yes", "on")
 YOLO_STRIDE_S = float(os.getenv("MAR_YOLO_PERIOD_S", "0.5"))
-YOLO_IMGSZ = int(os.getenv("MAR_YOLO_IMGSZ", "256"))
+YOLO_IMGSZ = int(os.getenv("MAR_YOLO_IMGSZ", "320"))
 # Gli oggetti YOLO restano validi per il decision engine per questo tempo dopo l'ultima inferenza
 YOLO_OBJ_TTL_S = float(os.getenv("MAR_YOLO_OBJ_TTL_S", "1.5"))
 TARGET_STREAM_FPS = float(os.getenv("MAR_TARGET_STREAM_FPS", "30"))
@@ -107,8 +107,9 @@ def _overlay_hud(frame_bgr, dist_cm, cmd, risk, fps_stream, fps_depth):
         "MODERATE": (0, 220, 255),
         "LOW": (0, 220, 0),
     }.get(risk, (200, 200, 200))
+    depth_label = f"Z={dist_cm:.0f}cm" if dist_cm is not None else "Z non misurata"
     lines = [
-        f"{cmd} | {risk} | Z={dist_cm:.0f}cm",
+        f"{cmd} | {risk} | {depth_label}",
         f"stream {fps_stream:.0f}fps | depth {fps_depth:.0f}fps",
         f"bands C<{DIST_CRITICAL_CM:.0f} H<{DIST_HIGH_CM:.0f} M<{DIST_MODERATE_CM:.0f}",
     ]
@@ -246,7 +247,9 @@ def run_vision_service(config: AppConfig):
                 continue
             left_raw, right_raw = pair
             try:
-                depth_res = depth_estimator.process_stereo_frame(left_raw, right_raw)
+                # The driver rotates the packed pair for the operator, also swapping its eyes.
+                # Calibration expects native sensor orientation/order; depth rectifies before rotating its output.
+                depth_res = depth_estimator.process_stereo_frame(cv2.flip(right_raw, -1), cv2.flip(left_raw, -1))
             except Exception as e:
                 print(f"[DEPTH] errore: {e}")
                 time.sleep(0.05)
@@ -302,12 +305,13 @@ def run_vision_service(config: AppConfig):
                         {
                             "timestamp": now,
                             "spatial_grid_3d": depth_res.get("spatial_grid_3d", {}),
+                            "depth_trustworthy": depth_res.get("diag", {}).get("has_trustworthy_z") is True,
                             "motion": depth_res.get("motion", {}),
                             "z_basso_cm": payload["z_basso_cm"],
                             "z_centro_cm": payload["z_centro_cm"],
                             "z_alto_cm": round(float(depth_res.get("z_alto_cm", 999.0)), 1),
                             "ground_hazard": payload["ground_hazard"],
-                            "target_dist_cm": payload["target_dist_cm"],
+                            "target_dist_cm": depth_res.get("diag", {}).get("measured_front_cm"),
                             "risk_level": payload["risk_level"],
                             "objects_count": len(objs_payload),
                             "objects": objs_payload,
@@ -398,10 +402,11 @@ def run_vision_service(config: AppConfig):
             right_raw = stereo_frame.right
 
             # Feed depth worker (keep only newest)
-            with depth_q_lock:
-                depth_queue.append((left_raw, right_raw))
-                if len(depth_queue) > 1:
-                    depth_queue[:] = depth_queue[-1:]
+            if not stereo_frame.is_mock:
+                with depth_q_lock:
+                    depth_queue.append((left_raw, right_raw))
+                    if len(depth_queue) > 1:
+                        depth_queue[:] = depth_queue[-1:]
 
             with state_lock:
                 depth_res = latest.get("depth_res")
@@ -425,11 +430,11 @@ def run_vision_service(config: AppConfig):
                 preview = _draw_yolo_objects(preview, objs_now, src_shape)
 
             dist_cm = float(depth_res["target_dist_cm"]) if depth_res else 999.0
-            cmd = depth_res["driving_command"] if depth_res else "…"
-            risk = depth_res.get("risk_level", classify_distance_cm(dist_cm)) if depth_res else "LOW"
+            cmd = depth_res["driving_command"] if depth_res else "STOP"
+            risk = depth_res.get("risk_level", classify_distance_cm(dist_cm)) if depth_res else "CRITICAL"
             preview = _overlay_hud(
                 _prep_stream_frame(preview),
-                dist_cm,
+                (depth_res or {}).get("diag", {}).get("measured_front_cm"),
                 cmd,
                 risk,
                 latest.get("fps_stream", 0.0),
@@ -458,7 +463,8 @@ def run_vision_service(config: AppConfig):
                     decisione_guida=cmd,
                     motivo_guida=depth_res["driving_reason"] if depth_res else "",
                     risk_level=risk,
-                    ostacolo_centrale_cm=round(dist_cm, 1),
+                    ostacolo_centrale_cm=round(dist_cm, 1),  # legacy decision display
+                    distanza_misurata_cm=diag.get("measured_front_cm"),
                     ostacolo_vicino_cm=round(float(depth_res["obstacle_dist_cm"]), 1)
                     if depth_res and depth_res.get("obstacle_found")
                     else 999.0,

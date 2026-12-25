@@ -7,6 +7,7 @@ upside-down mounting 180° rotation, and high-fidelity mock stream generation.
 
 from dataclasses import dataclass
 from typing import Optional, List
+import os
 import platform
 import subprocess
 import threading
@@ -59,7 +60,6 @@ class StereoCameraDriver:
         self._watchdog: Optional[threading.Thread] = None
 
         # Optional override for higher FPS (USB bandwidth). Example: 1280x400 @ 30.
-        import os
         if os.getenv("MAR_CAM_WIDTH"):
             try:
                 self.config.frame_width = int(os.getenv("MAR_CAM_WIDTH", self.config.frame_width))
@@ -188,14 +188,16 @@ class StereoCameraDriver:
         self.cap.set(cv2.CAP_PROP_FPS, self.config.fps)
 
         if platform.system() == "Linux" and self.active_index is not None:
+            auto = os.getenv("MAR_CAM_AUTO_EXPOSURE", "1").strip().lower() in ("1", "true", "yes")
+            exposure = "auto_exposure=3" if auto else "auto_exposure=1,exposure_time_absolute=800"
             try:
                 subprocess.run(
                     ["v4l2-ctl", "-d", f"/dev/video{self.active_index}", "-c",
-                     "auto_exposure=1,exposure_time_absolute=800,gain=120,gamma=150,white_balance_automatic=1"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2
+                     f"{exposure},gain=120,gamma=150,white_balance_automatic=1"],
+                    stdout=subprocess.DEVNULL, timeout=2, check=True,
                 )
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"  [CAMERA] Controlli esposizione non applicati: {exc}")
 
         try:
             self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
