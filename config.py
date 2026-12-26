@@ -24,6 +24,7 @@ class CameraConfig:
     auto_focus: bool = False     # Disabled for Global Shutter stability
     auto_exposure: bool = False  # Disabled for Global Shutter stability
     horizontal_split: bool = True
+    upside_down: bool = False    # Set True / MAR_CAM_UPSIDE_DOWN=1 only if camera is physically inverted
 
 
 @dataclass
@@ -55,6 +56,7 @@ class DepthConfig:
     use_wls_filter: bool = True
     enable_spatial_grid: bool = True
     ground_hazard_threshold_cm: float = 40.0 # Trigger STOP_TERRA when lower ground obstacle detected
+    upside_down: bool = False
 
 
 @dataclass

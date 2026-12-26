@@ -188,7 +188,11 @@ def run_vision_service(config: AppConfig):
     except Exception:
         pass
 
-    camera = StereoCameraDriver(config.camera, upside_down=True)
+    cam_upside_down = os.getenv("MAR_CAM_UPSIDE_DOWN", "0").strip().lower() in ("1", "true", "yes", "on")
+    config.camera.upside_down = cam_upside_down
+    config.depth.upside_down = cam_upside_down
+
+    camera = StereoCameraDriver(config.camera, upside_down=cam_upside_down)
     if not camera.open():
         print("✗ Impossibile inizializzare la fotocamera stereo.")
         sys.exit(1)
@@ -247,9 +251,13 @@ def run_vision_service(config: AppConfig):
                 continue
             left_raw, right_raw = pair
             try:
-                # The driver rotates the packed pair for the operator, also swapping its eyes.
-                # Calibration expects native sensor orientation/order; depth rectifies before rotating its output.
-                depth_res = depth_estimator.process_stereo_frame(cv2.flip(right_raw, -1), cv2.flip(left_raw, -1))
+                if camera.upside_down:
+                    # The driver rotates the packed pair for the operator, also swapping its eyes.
+                    # Calibration expects native sensor orientation/order; depth rotates its output.
+                    native_left, native_right = cv2.flip(right_raw, -1), cv2.flip(left_raw, -1)
+                else:
+                    native_left, native_right = left_raw, right_raw
+                depth_res = depth_estimator.process_stereo_frame(native_left, native_right)
             except Exception as e:
                 print(f"[DEPTH] errore: {e}")
                 time.sleep(0.05)

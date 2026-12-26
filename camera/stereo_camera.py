@@ -38,9 +38,9 @@ class StereoCameraDriver:
     and ensure buffer size 1 with minimal latency.
     """
 
-    def __init__(self, config: CameraConfig, upside_down: bool = True):
+    def __init__(self, config: CameraConfig, upside_down: Optional[bool] = None):
         self.config = config
-        self.upside_down = upside_down
+        self.upside_down = config.upside_down if upside_down is None else bool(upside_down)
         self.cap: Optional[cv2.VideoCapture] = None
         self.active_index: Optional[int] = None
         self.is_opened = False

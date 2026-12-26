@@ -203,7 +203,13 @@ class StereoDepthEstimator:
 
         # Tracker di movimento 3D e visione d'insieme
         self.motion_tracker = ObjectMotionTracker()
-        self.flip_image = os.getenv("MAR_FLIP_IMAGE", "1").strip().lower() in ("1", "true", "yes")
+        self.upside_down = bool(getattr(config, "upside_down", False))
+        flip_env = os.getenv("MAR_FLIP_IMAGE")
+        self.flip_image = (
+            flip_env.strip().lower() in ("1", "true", "yes")
+            if flip_env is not None
+            else False
+        )
 
         # Sicurezza e watchdog
         self.gs_prec = None
@@ -508,11 +514,18 @@ class StereoDepthEstimator:
         nomi_riga = ["Alto", "Centro", "Basso"]
         nomi_col = ["SX", "Centro", "DX"]
 
-        # Trasformazione nel frame del robot (rotazione 180° per montaggio a testa in giù)
-        punti_robot_cm = np.zeros_like(punti_3d_cm)
-        punti_robot_cm[:, :, 0] = -np.flip(np.flip(punti_3d_cm[:, :, 0], 0), 1)
-        punti_robot_cm[:, :, 1] = -np.flip(np.flip(punti_3d_cm[:, :, 1], 0), 1)
-        punti_robot_cm[:, :, 2] = np.flip(np.flip(punti_3d_cm[:, :, 2], 0), 1)
+        # Trasformazione nel frame del robot (ruota 180° solo se la camera è fisicamente sottosopra)
+        if self.upside_down:
+            punti_robot_cm = np.zeros_like(punti_3d_cm)
+            punti_robot_cm[:, :, 0] = -np.flip(np.flip(punti_3d_cm[:, :, 0], 0), 1)
+            punti_robot_cm[:, :, 1] = -np.flip(np.flip(punti_3d_cm[:, :, 1], 0), 1)
+            punti_robot_cm[:, :, 2] = np.flip(np.flip(punti_3d_cm[:, :, 2], 0), 1)
+            r_utile_min = int(H_vel * 0.28)
+            r_utile_max = int(H_vel * 0.85)
+        else:
+            punti_robot_cm = punti_3d_cm.copy()
+            r_utile_min = int(H_vel * 0.15)
+            r_utile_max = int(H_vel * 0.85)
 
         for r in range(3):
             for c in range(3):
@@ -538,11 +551,6 @@ class StereoDepthEstimator:
         z_centro_cm = spatial_grid_3d.get("Centro_Centro", (0.0, 0.0, 999.0))[2]
         z_alto_cm = spatial_grid_3d.get("Alto_Centro", (0.0, 0.0, 999.0))[2]
         ground_hazard = bool(z_basso_cm < 40.0)
-
-        # La telecamera è fisicamente invertita di 180°:
-        # Le righe 0 .. 0.28*H_vel corrispondono al basamento/tavolo del rover.
-        r_utile_min = int(H_vel * 0.28)
-        r_utile_max = int(H_vel * 0.85)
 
         # Corridoio nel FRAME ROBOT (non nel cloud grezzo non-flippato)
         roi_robot = punti_robot_cm[r_utile_min:r_utile_max, :, :]
@@ -571,7 +579,7 @@ class StereoDepthEstimator:
                 if len(rows_obs) >= 12:
                     ostacolo_trovato = True
                     dist_ostacolo_cm = float(np.median(roi_robot[:, :, 2][blob]))
-                    robot_disp = disparity_veloce[::-1, ::-1]
+                    robot_disp = disparity_veloce[::-1, ::-1] if self.upside_down else disparity_veloce
                     disp_mediana_obs = float(np.median(robot_disp[r_utile_min:r_utile_max, :][blob]))
 
                     # BBox nel frame eye (robot upright = già flip camera): scala griglia → eye
@@ -739,9 +747,13 @@ class StereoDepthEstimator:
             "measured_front_cm": round(measured_front_cm, 1) if measured_front_cm is not None else None,
         }
 
-        # 7. Rendering delle modalità video (raddrizzate 180° per correggere il montaggio)
-        flip_L = cv2.flip(rect_L, -1)
-        flip_R = cv2.flip(rect_R, -1)
+        # 7. Rendering delle modalità video (ruotate 180° solo se upside_down=True)
+        if self.upside_down:
+            flip_L = cv2.flip(rect_L, -1)
+            flip_R = cv2.flip(rect_R, -1)
+        else:
+            flip_L = rect_L
+            flip_R = rect_R
 
         if self.modalita_vista == 0:
             # Modo 0: Mix Stereo 50/50 fisso
@@ -765,7 +777,7 @@ class StereoDepthEstimator:
             disp_norm = np.clip(disp_full * (255.0 / (NUM_DISPARITIES * SGBM_DIV)), 0, 255).astype(np.uint8)
             depth_color = cv2.applyColorMap(disp_norm, cv2.COLORMAP_JET)
             depth_color[disp_full <= 0] = 0
-            composite_view = cv2.flip(depth_color, -1)
+            composite_view = cv2.flip(depth_color, -1) if self.upside_down else depth_color
             titolo_modo = "Mappa Profondita' (3D Heatmap)"
 
         else:
