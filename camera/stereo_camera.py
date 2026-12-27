@@ -173,19 +173,9 @@ class StereoCameraDriver:
             return ok
 
     def _apply_hardware_settings(self):
-        """Applies resolution, frame rate and disables auto-tuning for Global Shutter."""
+        """Applies V4L2 hardware controls and flushes warmup frames without reconfiguring active MJPG stream."""
         if not self.cap or not self.is_opened:
             return
-
-        try:
-            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.frame_width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.frame_height)
-        self.cap.set(cv2.CAP_PROP_FPS, self.config.fps)
 
         if platform.system() == "Linux" and self.active_index is not None:
             auto = os.getenv("MAR_CAM_AUTO_EXPOSURE", "1").strip().lower() in ("1", "true", "yes")
@@ -203,6 +193,13 @@ class StereoCameraDriver:
             self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
         except Exception:
             pass
+
+        # Flush initial frames after exposure/gain changes so MJPG packets settle.
+        for _ in range(3):
+            try:
+                self.cap.grab()
+            except Exception:
+                break
 
         act_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         act_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
